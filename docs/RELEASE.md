@@ -136,7 +136,7 @@ Worker は `releases/latest` を見るので、下書き・プレリリース（
 3. 前の版と違う鍵で署名した APK は、公開する前に止まります（公開済みの最新リリースの `update.json` にある証明書の SHA-256 と比べます）。比べる値を自分で決めるときだけ、Variables に `OCAPTURE_SIGNING_CERT_SHA256` を入れます。
 4. 正式リリースを作る（Run workflow で版の番号を入れるか、`v1.2.3` 形式のタグを push する）。APK と一緒に `update.json` が公開されます。
 
-`OCAPTURE_UPDATE_BASE_URL` が空のままビルドした APK には自動アップデートが入りません（設定画面にも出ず、通信もしません）。
+`OCAPTURE_UPDATE_BASE_URL` が空のままビルドした APK には自動アップデートが入りません（設定画面にも出ず、通信もしません）。正式リリースは、これが空だとビルドの前に止まります。
 手元で試すときは `./gradlew -Pocapture.updateBaseUrl=https://... assembleRelease` でも渡せます。
 
 ### 動き
