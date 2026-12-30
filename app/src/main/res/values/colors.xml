@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="background">#FF0B0D10</color>
+
+    <!-- Launcher colors mirror the Material 3 Expressive DarkPalette. -->
+    <color name="launcher_background">#FF0B0F12</color>
+    <color name="launcher_foreground">#FF7FD0FF</color>
+    <color name="launcher_alignment">#FFB6C9DA</color>
+</resources>

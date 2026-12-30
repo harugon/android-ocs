@@ -1,0 +1,214 @@
+name: Release
+
+# main への push（プルリクエストのマージ）のたびに、正式リリースを自動で作る。
+# 番号は「app/build.gradle.kts の versionName の上2つ」＋「このワークフローの実行番号」（例：0.6.9）。
+# 番号を自分で決めたいときは、手動実行（workflow_dispatch）で入れるか、v* タグを push する。
+# 手動実行で番号を空にするとプレリリースになる。タグは ci- で始まる名前にし、v* タグと衝突しないようにする。
+# v1.2.3 形式のタグでは自動アップデート用の update.json も作り、APK と一緒に添付する。
+# リリースはまず下書きで作り、APK・update.json・SHA256SUMS.txt がそろってから公開する
+# （配信 Worker は公開済みの最新リリース（releases/latest）しか見ないので、途中で失敗しても端末には届かない）。
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+    # 文書だけの変更では新しい版を作らない（タグの push には効かない）
+    paths-ignore: ['**.md', 'docs/**']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '公開する版の番号（例：0.6.0）。空なら試し用のプレリリース'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+# versionCode の確認と公開が同時に走らないよう、リリースは常に1本ずつ処理する
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      # 署名鍵は GitHub Secrets からだけ受け取る。足りなければ、時間のかかるビルドの前に止める
+      - name: Check signing secrets
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+        run: |
+          missing=()
+          for name in KEYSTORE_BASE64 KEYSTORE_PASSWORD KEY_ALIAS; do
+            [[ -n "${!name}" ]] || missing+=("$name")
+          done
+          if (( ${#missing[@]} )); then
+            echo "::error::GitHub Secrets に ${missing[*]} を登録してください（docs/RELEASE.md の「Secrets と署名鍵」）"; exit 1
+          fi
+
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Install Android SDK packages
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "platforms;android-37.2" "build-tools;37.0.0" > /dev/null
+
+      - name: Resolve version
+        id: version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          # スマホの入力で付きやすい前後の空白と、先頭の v は取り除く
+          input=$(tr -d '[:space:]' <<<"$INPUT_VERSION"); input="${input#[vV]}"
+          base=$(sed -n 's/.*versionName = "\(.*\)".*/\1/p' app/build.gradle.kts | head -1)
+          # 手元のビルド（versionCode 1）より常に大きくする
+          code=$((1000 + GITHUB_RUN_NUMBER))
+          if [[ "$GITHUB_REF_TYPE" == "tag" && "$GITHUB_REF_NAME" == v* ]]; then
+            name="${GITHUB_REF_NAME#v}"; tag="$GITHUB_REF_NAME"; prerelease=false
+            if [[ ! "$tag" =~ ^v[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}$ ]]; then
+              echo "::error::release tag must look like v1.2.3 (got $tag)"; exit 1
+            fi
+          elif [[ -n "$input" || "$GITHUB_EVENT_NAME" == "push" ]]; then
+            tags=$(git ls-remote --tags --refs origin 'v*' | sed 's#.*refs/tags/##')
+            tags=$(grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' <<<"$tags" || true)
+            if [[ -n "$input" ]]; then
+              name="$input"
+            else
+              # 公開済みの版の上2つのほうが新しければ、そちらに続ける
+              series=$(printf '%s\n' "$tags" "v$base" | grep . | sort -V | tail -1 | sed 's/^v//')
+              name="${series%.*}.$GITHUB_RUN_NUMBER"
+            fi
+            tag="v$name"; prerelease=false
+            if [[ ! "$tag" =~ ^v[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}$ ]]; then
+              echo "::error::版の番号は 0.6.0 のように入れてください（入力：$name）"; exit 1
+            fi
+            if [[ "$GITHUB_REF" != refs/heads/main ]]; then
+              echo "::error::正式リリースは main からだけ作れます（いまは $GITHUB_REF_NAME）"; exit 1
+            fi
+            if grep -qxF "$tag" <<<"$tags"; then
+              echo "::error::$tag はもうあります。次の番号を入れてください"; exit 1
+            fi
+            newest=$(printf '%s\n' "$tags" "$tag" | grep . | sort -V | tail -1)
+            if [[ "$newest" != "$tag" ]]; then
+              echo "::error::$newest より大きい番号にしてください（$tag）"; exit 1
+            fi
+          else
+            name="${base}-ci.${GITHUB_RUN_NUMBER}"; tag="ci-${base}-${GITHUB_RUN_NUMBER}"; prerelease=true
+          fi
+          {
+            echo "code=$code"
+            echo "name=$name"
+            echo "tag=$tag"
+            echo "prerelease=$prerelease"
+          } >> "$GITHUB_OUTPUT"
+          echo "versionCode=$code versionName=$name tag=$tag prerelease=$prerelease"
+
+      # 公開済みの最新リリースより versionCode が大きいことを確かめる（下げると端末が更新できない）
+      - name: Check versionCode against the published release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CODE: ${{ steps.version.outputs.code }}
+        run: |
+          latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" 2>/dev/null || true)
+          : > published.txt
+          if [[ -n "$latest" ]]; then
+            url=$(jq -r '.assets[] | select(.name == "update.json") | .url' <<<"$latest" | head -1)
+            if [[ -n "$url" ]]; then
+              gh api -H "Accept: application/octet-stream" "$url" > published.txt
+            else
+              jq -r '.body // ""' <<<"$latest" > published.txt
+            fi
+          fi
+          python3 .github/ci/release_metadata.py check-version --version-code "$CODE" --published published.txt
+
+      - name: Test and build signed release APK
+        env:
+          OCAPTURE_VERSION_CODE: ${{ steps.version.outputs.code }}
+          OCAPTURE_VERSION_NAME: ${{ steps.version.outputs.name }}
+          # 配信 Worker のベース URL（リポジトリの Variables に設定）。未設定なら自動アップデートは入らない
+          OCAPTURE_UPDATE_BASE_URL: ${{ vars.OCAPTURE_UPDATE_BASE_URL }}
+          # クラッシュ報告の送信先（任意）。未設定なら報告を送らないアプリになる
+          SENTRY_DSN: ${{ secrets.SENTRY_DSN }}
+          # 署名鍵（GitHub Secrets）
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+        run: .github/ci/build-release.sh -Dorg.gradle.jvmargs="-Xmx4g -Dfile.encoding=UTF-8" test
+
+      - name: Verify signature and collect files
+        id: files
+        run: |
+          mkdir -p dist
+          apk="dist/OCaptureStudio-${{ steps.version.outputs.name }}.apk"
+          cp app/build/outputs/apk/release/app-release.apk "$apk"
+          "$ANDROID_HOME/build-tools/37.0.0/apksigner" verify --print-certs "$apk"
+          (cd dist && sha256sum "$(basename "$apk")" > SHA256SUMS.txt)
+          cp app/build/outputs/mapping/release/mapping.txt "dist/mapping-${{ steps.version.outputs.name }}.txt"
+          echo "apk=$apk" >> "$GITHUB_OUTPUT"
+
+      - name: Generate update.json
+        if: steps.version.outputs.prerelease == 'false'
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+          APK: ${{ steps.files.outputs.apk }}
+          # 署名証明書の SHA-256（任意）。未設定なら、公開済みの最新リリースの update.json の値を使う
+          EXPECTED_CERT: ${{ vars.OCAPTURE_SIGNING_CERT_SHA256 }}
+        run: |
+          # アプリの更新のお知らせに出る文。PR のマージなら PR の題名（本文の1行目）、そのほかはコミットの題名を使う
+          notes=$(git log -1 --format='%s')
+          if [[ "$notes" == "Merge pull request "* ]]; then
+            title=$(git log -1 --format='%b' | sed '/^[[:space:]]*$/d' | head -n 1)
+            [[ -n "$title" ]] && notes="$title"
+          fi
+          printf '%s\n' "$notes" > dist/notes.txt
+          args=()
+          # 前の版と違う鍵で署名した APK は端末を更新できないので、公開する前に止める
+          [[ -n "$EXPECTED_CERT" ]] || EXPECTED_CERT=$(jq -r '.signingCertificateSha256 // empty' published.txt 2>/dev/null || true)
+          [[ -n "$EXPECTED_CERT" ]] && args+=(--expected-cert "$EXPECTED_CERT")
+          python3 .github/ci/release_metadata.py generate \
+            --apk "$APK" --app-id ocapture --package-name com.harugon.ocapture --tag "$TAG" \
+            --out dist/update.json --notes-file dist/notes.txt --commit "$GITHUB_SHA" \
+            --build-tools "$ANDROID_HOME/build-tools/37.0.0" "${args[@]}"
+          rm dist/notes.txt
+          (cd dist && sha256sum update.json >> SHA256SUMS.txt)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: OCaptureStudio-${{ steps.version.outputs.name }}
+          path: dist/
+          # 同じファイルを GitHub Release に添付するので、Actions 側には短くしか残さない
+          retention-days: 1
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+          NAME: ${{ steps.version.outputs.name }}
+          CODE: ${{ steps.version.outputs.code }}
+          PRERELEASE: ${{ steps.version.outputs.prerelease }}
+        run: |
+          flags=(--draft)
+          [[ "$PRERELEASE" == "true" ]] && flags+=(--prerelease)
+          assets=("${{ steps.files.outputs.apk }}" dist/SHA256SUMS.txt)
+          [[ -f dist/update.json ]] && assets+=(dist/update.json)
+          notes="versionName: ${NAME} / versionCode: ${CODE}
+          commit: ${GITHUB_SHA}
+
+          実機での動作は未検証です。"
+          gh release create "$TAG" "${assets[@]}" \
+            --target "$GITHUB_SHA" --title "OCapture Studio ${NAME}" --notes "$notes" "${flags[@]}"
+          # すべての添付がそろったことを確かめてから公開する
+          count=$(gh release view "$TAG" --json assets --jq '.assets | length')
+          if [[ "$count" -ne "${#assets[@]}" ]]; then
+            echo "::error::expected ${#assets[@]} assets, found $count; leaving the release as a draft"; exit 1
+          fi
+          publish=(--draft=false)
+          [[ "$PRERELEASE" == "false" ]] && publish+=(--latest)
+          gh release edit "$TAG" "${publish[@]}"

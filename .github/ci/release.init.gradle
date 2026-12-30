@@ -1,0 +1,17 @@
+// CI リリース用の Gradle init スクリプト。
+// ビルドスクリプト（app/build.gradle.kts）を変更せずに versionCode / versionName を差し替える。
+// 環境変数 OCAPTURE_VERSION_CODE / OCAPTURE_VERSION_NAME が無ければ何もしない。
+def versionCode = System.getenv("OCAPTURE_VERSION_CODE")
+def versionName = System.getenv("OCAPTURE_VERSION_NAME")
+
+allprojects {
+    pluginManager.withPlugin("com.android.application") {
+        def components = extensions.getByName("androidComponents")
+        components.onVariants(components.selector().all()) { variant ->
+            variant.outputs.each { output ->
+                if (versionCode) output.versionCode.set(versionCode as Integer)
+                if (versionName) output.versionName.set(versionName)
+            }
+        }
+    }
+}
